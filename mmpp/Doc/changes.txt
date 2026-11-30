@@ -1,0 +1,6 @@
+Version 0.0.1 (29 October 2026) - rel 10.0.0
+ The Mosel program mmpp is a general purpose macro processor.
+ A macro preprocessor operates as a text-replacement tool: it is employed to
+ re-use text templates, typically in computer programming applications, but
+ also in text editing and text-processing applications.
+

@@ -22,7 +22,7 @@
 
 *******************************************************!)
 model moseltest
-version 1.0.0
+version 1.0.1
 uses 'mmsystem','mmjobs','mmxml','mmreflect'
 
 !@mc.def help text,specific
@@ -277,8 +277,9 @@ end-declarations
  OPTTYPES("runstat"):="int"	;OPHELP("runstat"):="Expected run status (default=0)"
  OPTTYPES("exitcode"):="int"	;OPHELP("exitcode"):="Expected exit code (default=0)"
  OPTTYPES("restart"):="boo"	;OPHELP("restart"):="If true: restart the Mosel instance after this test"
+ OPTTYPES("restart_safe"):="boo";OPHELP("restart_safe"):="If true: restart the Mosel instance after this test (ignore process crash)"
  OPTTYPES("newinst"):="boo"	;OPHELP("newinst"):="If true: start a new Mosel instance for this test"
- OPTTYPES("build"):="lst"	;OPHELP("build"):="List of packages/modules to build"
+ OPTTYPES("build"):="lst"	;OPHELP("build"):="List of packages/modules/executables to build"
  OPTTYPES("package"):="txt"	;OPHELP("package"):="=package name => not run, bim will be saved"
  OPTTYPES("module"):="txt"	;OPHELP("module"):="=module name => not run, dso will be saved"
  OPTTYPES("copy"):="lst"	;OPHELP("copy"):="List of files to copy into the working directory"
@@ -600,7 +601,7 @@ procedure printhelp
  else
   writeln
  end-if
- writeln("(c) Copyright Fair Isaac Corporation 2015-2025. All rights reserved")
+ writeln("(c) Copyright Fair Isaac Corporation 2015-2026. All rights reserved")
  writeln("\nUsage: moseltest [rtpar1=val1 [rtpar2=val2 ...]]\n        or\n       moseltest HELP=true")
  writeln("\nAvailable runtime parameters:")
  getallparams(lsp)
@@ -981,7 +982,8 @@ procedure endtest(tres:s_test)
     end-if
    end-if
    detachworker(tres)
-   if tres.status<=TST_SKIPPED and wkr.minst.status=-3 then
+   if tres.status<=TST_SKIPPED and wkr.minst.status=-3 and
+      opts("restart_safe")<>"true" then
     tres.msg:="Abnormal instance termination"
     tres.status:=TST_ERROR
    end-if
@@ -1051,7 +1053,8 @@ procedure attachworker(f:string,tres:s_test)
   end-if
 
   ! restart on detach if resquested or dummy test (num=0)
-  if tres.opts("restart")="true" or tres.num=0 : wkr.onceonly:=true
+  if tres.opts("restart")="true" or
+     tres.opts("restart_safe")="true" or tres.num=0 : wkr.onceonly:=true
 
   setcontrol(wkr.minst,"lang","en")
   outpath:=string(expandpath(outlog(tres)))
@@ -1216,9 +1219,17 @@ function dobuild(wkr:s_worker,tobuild:text):boolean
      returned:=true
      break
     end-if
-   elif domake(wkr,td) then
-    returned:=true
-    break
+   else
+    ! special case of executables: add/remove '.exe' extension
+    if endswith(td,".exe") then
+     if sysname<>"windows": td-=".exe"
+    elif sysname="windows" and findtext(td,'.',1)<1 then
+     td+=".exe"
+    end-if
+    if domake(wkr,td) then
+     returned:=true
+     break
+    end-if
    end-if
   end-do
  end-if
@@ -1875,6 +1886,9 @@ end-procedure
 !* Prepare system dependent stuff
 !**********************************
 procedure setsysdep
+ declarations
+  lsf:list of text
+ end-declarations
  sysname:=string(tolower(getsysinfo(SYS_NAME)))
  sysarch:=integer(getsysinfo(SYS_ARCH))
  sysproc:=string(tolower(getsysinfo(SYS_PROC)))
@@ -1918,9 +1932,14 @@ procedure setsysdep
   else
    writeln('CFLAGS=-nologo -Zi -MD -GS- -I"$(XPRESSDIR)\include"')
   end-if
+  if filexists(getenv("XPRESSDIR")+"/lib/xprm.lib") then
+   writeln("XMLIB=xprm.lib")
+  else
+   writeln("XMLIB=xprm_mc.lib xprm_rt.lib")
+  end-if
   writeln(`WIN32
 .c.exe:
-	$(CC) $(CFLAGS) $< -link -libpath:"$(XPRESSDIR)\lib" xprm_mc.lib xprm_rt.lib xprd.lib bindrvMD.lib
+	$(CC) $(CFLAGS) $< -link -libpath:"$(XPRESSDIR)\lib" $(XMLIB) xprd.lib bindrvMD.lib
 .c.dso:
 	$(CC) $(CFLAGS) -LD $< -Fe$*.dso
 .mos.bim:
@@ -1988,9 +2007,15 @@ MAKEDSO=$(CC) -m64 -dynamiclib
 MAC`)
    end-case
   end-if
+  findfiles(SYS_NODIR,lsf,getenv("XPRESSDIR")+"/lib","libxprm.*")
+  if lsf.size>0 then
+   writeln("XMLIB=-lxprm")
+  else
+   writeln("XMLIB=-lxprm_mc -lxprm_rt")
+  end-if
   writeln(`UNX
 .c:
-	$(CC) $(CFLAGS) $(LDFLAGS) $< -L$(XPRESSDIR)/lib -lxprm_mc -lxprm_rt -lxprd -lbindrv -lpthread -o $*
+	$(CC) $(CFLAGS) $(LDFLAGS) $< -L$(XPRESSDIR)/lib $(XMLIB) -lxprd -lbindrv -lpthread -o $*
 .c.dso:
 	$(CC) -c $(CFLAGS) $<
 	$(MAKEDSO) $*.o -o $*.dso

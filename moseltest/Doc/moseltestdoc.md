@@ -314,7 +314,7 @@ Space-separated list of file names to be copied into the working
 #### errexpect
 Similar as 'outexpect' but expressions are searched in the error
         stream.
-S#### exitcode
+#### exitcode
 Eexpected exit code (integer).
         By default a test is successful after the model execution returns
         the execution exit code 0. This tag specifies an alternative

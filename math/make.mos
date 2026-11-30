@@ -31,12 +31,30 @@ parameters
  SAVELOGS=false   ! whether to save logs when testing
 end-parameters
 
+forward procedure mk_mmendian_h
+
 if TODO="test" then
  runcmd("moseltest","LIBPATH="+BUILDDIR+"/dso","SAVELOGS="+SAVELOGS)
 else
+ mk_mmendian_h
  LIBS('posix')+=['m']
  c2dso(['math.c','bigint.c'],BUILDDIR+'/dso/math.dso')
- cp('mmath.h',BUILDDIR+'/include/mmath.h')
+ cp('mmath.h',BUILDDIR+'/include/mosel/mmath.h')
 end-if
+
+! Generate (or delete) mmendian.h
+procedure mk_mmendian_h
+ if runmode='clean' then
+  cleanfiles('mmendian.h')
+ else
+  if not isregfile("mmendian.h") then
+   fopen("mmendian.h",F_OUTPUT)
+   writeln("#ifndef MM_IS_LITTLE_ENDIAN\n#define MM_IS_LITTLE_ENDIAN ",
+    if(getsysinfo(SYS_ENDIAN)="little-endian",1,0),
+    "\n#endif")
+   fclose(F_OUTPUT)
+  end-if
+ end-if
+end-procedure
 
 end-model

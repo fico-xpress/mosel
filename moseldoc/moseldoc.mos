@@ -142,7 +142,7 @@ procedure banner
  else
   writeln
  end-if
- writeln("(c) Copyright Fair Isaac Corporation 2015-2025. All rights reserved")
+ writeln("(c) Copyright Fair Isaac Corporation 2015-2026. All rights reserved")
  writeln(_("Link date"),": ",getparam("parser_date")," ",getparam("parser_time"))
 end-procedure
 

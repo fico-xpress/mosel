@@ -26,7 +26,6 @@
 cl /nologo /MD /I%XPRESSDIR%\include /LD random.c /Ferandom.dso
 gcc -Wall -o random.dso -shared -D_REENTRANT -I${XPRESSDIR}/include random.c -lm
 */
-
 /* 
    A C-program for MT19937, with initialization improved 2002/1/26.
    Coded by Takuji Nishimura and Makoto Matsumoto.
@@ -230,7 +229,7 @@ static int chkres(int r)
 { return 0; }
 
 /**************************************/
-/* Reset the random module for a run  */
+/* Reset the random module for a run */
 /**************************************/
 static void *rnd_reset(XPRMcontext ctx,void *libctx,int version)
 {
