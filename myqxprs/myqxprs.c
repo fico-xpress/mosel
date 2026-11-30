@@ -37,7 +37,7 @@
 #define XPRM_NICOMPAT 6000000   /* Compatibility level: Mosel 6.0.0 */
 #include "xprm_ni.h"            /* Mosel NI header file */
 #include "xprnls.h"             /* Character encoding conversion routines */
-#include "mmnl.h"               /* mmnl module extension */
+#include "mosel/mmnl.h"         /* mmnl module extension */
 
 #include "xprs.h"               /* Solver library header file */
 

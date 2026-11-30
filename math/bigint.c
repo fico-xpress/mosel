@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <ctype.h>
 #include <limits.h>
+#include "mmendian.h"
 
 #ifdef _WIN32
 #define snprintf _snprintf
@@ -982,8 +983,21 @@ static int bi_tostr(XPRMcontext ctx,void *libctx,void *toprt,char *str,int len,i
     memset(str,0,sizeof(int64_t));
    else
    {
-    /* We assume that all supported platforms are little endian */
+#if MM_IS_LITTLE_ENDIAN == 1
     memcpy(str,&BIVAL(toprt),sizeof(int64_t));
+#else
+    char *bi;
+
+    bi=(char *)&BIVAL(toprt);
+    str[0]=bi[7];
+    str[1]=bi[6];
+    str[2]=bi[5];
+    str[3]=bi[4];
+    str[4]=bi[3];
+    str[5]=bi[2];
+    str[6]=bi[1];
+    str[7]=bi[0];
+#endif
    }
   }
   return sizeof(int64_t);
@@ -1017,8 +1031,21 @@ static int bi_fromstr(XPRMcontext ctx,void *libctx,void *toinit,const char *str,
    return XPRM_RT_ERROR;
   else
   {
-   /* We assume that all supported platforms are little endian */
+#if MM_IS_LITTLE_ENDIAN == 1
    memcpy(&BIVAL(toinit),str,sizeof(int64_t));
+#else
+    char *bi;
+
+    bi=(char *)&BIVAL(toinit);
+    bi[0]=str[7];
+    bi[1]=str[6];
+    bi[2]=str[5];
+    bi[3]=str[4];
+    bi[4]=str[3];
+    bi[5]=str[2];
+    bi[6]=str[1];
+    bi[7]=str[0];
+#endif
    return XPRM_RT_OK;
   }
  }

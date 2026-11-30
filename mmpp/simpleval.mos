@@ -1,0 +1,495 @@
+(!******************************************************
+  File simpleval.mos
+  ``````````````````
+  A simple expression evaluator
+
+  author: Y. Colombani
+
+  (c) Copyright 2026 Fair Isaac Corporation
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+
+*******************************************************!)
+! The result of an evaluation is either a real or a text. For a boolean
+! result the value is 0 (false) or 1 (true)
+! any sequence of characters (excluding "and","or" and "not") is handled
+! as a string constant. A numerical value must start with a digit and it is
+! parsed as a real number. A text string might be quoted with `` ''
+! supported arithmetic operators: +,-,*,/
+! supported string operators: +,-
+! supported logical operators: and,or,not
+! supported comparators: <,>,=,<>,<=,>=  (for both text and numbers)
+! The usual evaluation order is respected, parentheses may be used to group
+! subexpressions.
+! When an operation requires a specific type (real,text or boolean), both
+! operands are converted to this type
+! When an operation supports both text and numbers, if any of the operands
+! is textual, the other operand will be converted to a text
+! For conversion to boolean: 0 or an empty string if false, anything else is true
+package simpleval
+options noimplicit
+uses 'mmsystem'
+
+declarations
+ TK_TAB      = 9
+ TK_LF       =10
+ TK_FF       =12
+ TK_CR       =13
+ TK_SPACE    =32
+ TK_SGLQUOTE =39
+ TK_PAROPEN  =40
+ TK_PARCLOSE =41
+ TK_STAR     =42
+ TK_PLUS     =43
+ TK_MINUS    =45
+ TK_SLASH    =47
+ TK_LESSER   =60
+ TK_EQUAL    =61
+ TK_GREATER  =62
+ TK_BAKQUOTE =96
+
+ TK_STRING   =265
+ TK_NUMBER   =266
+ TK_GE       =271    ! >=
+ TK_LE       =272    ! <=
+ TK_DIFF     =273    ! <>
+
+ TK_AND      =301
+ TK_NOT      =343
+ TK_OR       =348
+
+ TK_EOF      =400
+
+ separator={TK_TAB,TK_LF,TK_FF,TK_CR,TK_SPACE,TK_PAROPEN,TK_PARCLOSE,
+            TK_STAR,TK_PLUS,TK_MINUS,TK_SLASH,TK_LESSER,TK_EQUAL,TK_GREATER}
+ space={TK_TAB,TK_LF,TK_FF,TK_CR,TK_SPACE}
+ digit=48..57
+ comparator={TK_LESSER,TK_EQUAL,TK_GREATER,TK_GE,TK_LE,TK_DIFF}
+
+ Token=record
+         code:integer
+         col:integer
+         value:any
+       end-record
+ EvalCtx=record
+          current:Token
+          curndx:integer
+          lst:list of Token
+          status:integer
+          fmterr:string
+          lnum:integer
+          fname:text
+         end-record
+ RValue=text or real or boolean
+
+! Prototypes
+ function tokenize(line:text):list of Token
+ function readstring(line:text,c:integer,lst:list of Token):integer
+ function readnumber(line:text,c:integer,lst:list of Token):integer
+ function eval_log_expr(ctx:EvalCtx):RValue
+ function eval_and_expr(ctx:EvalCtx):RValue
+ function eval_simple_lterm(ctx:EvalCtx):RValue
+ function eval_arith_expr(ctx:EvalCtx):RValue
+ function eval_mult_expr(ctx:EvalCtx):RValue
+ function eval_mult_uexpr(ctx:EvalCtx):RValue
+ function eval_simple_aterm(ctx:EvalCtx):RValue
+ procedure next_token(ctx:EvalCtx)
+ function get_token(ctx:EvalCtx):integer
+ function asbool(a:RValue):boolean
+ function asnum(a:RValue):real
+ procedure synctypes(a:RValue,b:RValue)
+end-declarations
+
+!*************************
+!* Evaluate an expression
+!*************************
+! fname: source file name (for error messages)
+! lnum: line in source file (for error messages)
+! fmterr: formattext format for errors
+!         (default:"Eval: E-999 at (%d,%d) of `%s': %s.")
+! line: text to process
+! result: result of evaluation as a real or text
+! the returned status indicates whether an error occurred (0=no error)
+public function evaluate(fname:text,lnum:integer,fmterr:string,line:text,result:any):integer
+ declarations
+  ctx:EvalCtx
+ end-declarations
+ ctx.lst:=tokenize(line)
+ if ctx.lst.size=0 then
+  result:=0.0
+ else
+  ctx.fname:=fname
+  ctx.lnum:=lnum
+  ctx.fmterr:=if(fmterr='',_("Eval: E-999 at line %d of `%s': %s."),fmterr)
+  ctx.lst+=[Token(.code:=TK_EOF,.col:=line.size,.value:=text(""))]
+  next_token(ctx)
+  result:=eval_log_expr(ctx)
+  if result is boolean: result:=real(result)
+  returned:=ctx.status
+ end-if
+end-function
+
+!+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+!+++++++++++++++++++++++++++++++++++++++++++++++++++++ Tokenizer
+!+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+!***********************
+!* Tokenize a text line
+!***********************
+function tokenize(line:text):list of Token
+ declarations
+  c,cc,cmax:integer
+ end-declarations
+ c:=1
+ cmax:=line.size
+ while(c<=cmax) do
+  cc:=getchar(line,c)
+  if cc in space then
+   c+=1
+  elif cc=TK_LESSER then
+    if c<cmax and getchar(line,c+1)=TK_EQUAL then
+     returned+=[Token(.code:=TK_LE,.col:=c,.value:="<=")]
+     c+=2
+    elif c<cmax and getchar(line,c+1)=TK_GREATER then
+     returned+=[Token(.code:=TK_DIFF,.col:=c,.value:="<>")]
+     c+=2
+    else
+     returned+=[Token(.code:=TK_LESSER,.col:=c,.value:="<")]
+     c+=1
+    end-if
+  elif cc=TK_GREATER then
+    if c<cmax and getchar(line,c+1)=TK_EQUAL then
+     returned+=[Token(.code:=TK_GE,.col:=c,.value:=">=")]
+     c+=2
+    else
+     returned+=[Token(.code:=TK_GREATER,.col:=c,.value:=">")]
+     c+=1
+    end-if
+  elif cc in {TK_PAROPEN,TK_PARCLOSE,TK_STAR,TK_PLUS,TK_MINUS,TK_EQUAL,TK_SLASH} then
+    returned+=[Token(.code:=cc,.col:=c,.value:=string(copytext(line,c,c)))]
+    c+=1
+  elif cc=getchar('a') and c+2<cmax and getchar(line,c+1)=getchar('n') and getchar(line,c+2)=getchar('d') and getchar(line,c+3) in separator then
+     returned+=[Token(.code:=TK_AND,.col:=c,.value:="and")]
+     c+=3
+  elif cc=getchar('n') and c+2<cmax and getchar(line,c+1)=getchar('o') and getchar(line,c+2)=getchar('t') and getchar(line,c+3) in separator then
+     returned+=[Token(.code:=TK_NOT,.col:=c,.value:="not")]
+     c+=3
+  elif cc=getchar('o') and c+1<cmax and getchar(line,c+1)=getchar('r') and getchar(line,c+2) in separator then
+     returned+=[Token(.code:=TK_OR,.col:=c,.value:="or")]
+     c+=2
+  elif cc in digit then
+    c:=readnumber(line,c,returned)
+  else
+    c:=readstring(line,c,returned)
+  end-if
+ end-do
+end-function
+
+!********************************************
+!* Read a string, possibly quoted with `` ''
+!********************************************
+function readstring(line:text,c:integer,lst:list of Token):integer
+ declarations
+  value:text
+  cmax,cstart:integer
+ end-declarations
+ value:=text("")
+ cmax:=line.size
+ if getchar(line,c)=TK_BAKQUOTE and c+3<=cmax and
+    getchar(line,c+1)=TK_BAKQUOTE then
+  c+=2
+  cstart:=c
+  while (c<=cmax) do
+   if getchar(line,c)=TK_SGLQUOTE and c<cmax and getchar(line,c+1)=TK_SGLQUOTE then
+    value:=copytext(line,cstart,c-1)
+    returned:=c+2
+    break
+   else
+    c+=1
+   end-if
+  end-do
+  if returned=0 then   ! unfinished string
+   value:=copytext(line,cstart,c)
+   returned:=c+1
+  end-if
+ else
+  cstart:=c
+  while (c<=cmax and getchar(line,c) not in separator) do
+   c+=1
+  end-do
+  value:=copytext(line,cstart,c-1)
+  returned:=c
+ end-if
+ lst+=[Token(.code:=TK_STRING,.col:=cstart,.value:=value)]
+end-function
+
+!****************
+!* Read a number
+!****************
+function readnumber(line:text,c:integer,lst:list of Token):integer
+ declarations
+  r:real
+ end-declarations
+ r:=parsereal(line,c)
+ lst+=[Token(.code:=TK_NUMBER,.col:=c,.value:=r)]
+ returned:=getparam("sys_endparse")
+end-function
+
+
+!+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+!+++++++++++++++++++++++++++++++++++++++++++++++++++++ Evaluator
+!+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+!*********************
+!* Logical expression
+!*********************
+function eval_log_expr(ctx:EvalCtx):RValue
+ returned:=eval_and_expr(ctx)
+ while (not asbool(returned) and ctx.current.code=TK_OR) do
+  next_token(ctx)
+  returned:=asbool(eval_and_expr(ctx))
+ end-do
+end-function
+
+!***************************
+!* Logical "and" expression
+!***************************
+function eval_and_expr(ctx:EvalCtx):RValue
+ returned:=eval_simple_lterm(ctx)
+ while (asbool(returned) and ctx.current.code=TK_AND) do
+  next_token(ctx)
+  returned:=asbool(eval_simple_lterm(ctx))
+ end-do
+end-function
+
+!****************************
+!* Simple logical expression
+!****************************
+function eval_simple_lterm(ctx:EvalCtx):RValue
+ declarations
+  expr:RValue
+ end-declarations
+ if ctx.current.code=TK_NOT then
+  next_token(ctx)
+  returned:=not asbool(eval_and_expr(ctx))
+ else
+  returned:=eval_arith_expr(ctx)
+  if ctx.current.code in comparator then
+   with op=get_token(ctx) do
+    expr:=eval_arith_expr(ctx)
+    synctypes(returned,expr)
+    case op of
+     TK_LESSER:
+      if returned is real then
+       returned:= returned.real<expr.real
+      else
+       returned:= returned.text<expr.text
+      end-if
+     TK_EQUAL:
+      if returned is real then
+       returned:= returned.real=expr.real
+      else
+       returned:= returned.text=expr.text
+      end-if
+     TK_GREATER:
+      if returned is real then
+       returned:= returned.real>expr.real
+      else
+       returned:= returned.text>expr.text
+      end-if
+     TK_GE:
+      if returned is real then
+       returned:= returned.real>=expr.real
+      else
+       returned:= returned.text>=expr.text
+      end-if
+     TK_LE:
+      if returned is real then
+       returned:= returned.real<=expr.real
+      else
+       returned:= returned.text<=expr.text
+      end-if
+     TK_DIFF:
+      if returned is real then
+       returned:= returned.real<>expr.real
+      else
+       returned:= returned.text<>expr.text
+      end-if
+    end-case
+   end-do
+  end-if
+ end-if
+end-function
+
+!*******************************************
+!* Arithmetic expression (<=> sum of terms)
+!*******************************************
+function eval_arith_expr(ctx:EvalCtx):RValue
+ declarations
+  expr:RValue
+ end-declarations
+ returned:=eval_mult_expr(ctx)
+ while (ctx.current.code=TK_PLUS or ctx.current.code=TK_MINUS)
+  with op=get_token(ctx) do
+   expr:=eval_mult_expr(ctx)
+   synctypes(returned,expr)
+   if op=TK_PLUS then
+    if returned is text then
+     returned:=returned.text+expr.text
+    else
+     returned:=asnum(returned)+asnum(expr)
+    end-if
+   else
+    if returned is text then
+     returned:=returned.text-expr.text
+    else
+     returned:=asnum(returned)-asnum(expr)
+    end-if
+   end-if
+  end-do
+end-function
+
+!**********
+!* Product
+!**********
+function eval_mult_expr(ctx:EvalCtx):RValue
+ declarations
+  expr:RValue
+ end-declarations
+ returned:=eval_mult_uexpr(ctx)
+ while (ctx.current.code=TK_STAR or ctx.current.code=TK_SLASH)
+  with op=get_token(ctx) do
+   expr:=eval_mult_uexpr(ctx)
+   if op=TK_STAR then
+    returned:=asnum(returned)*asnum(expr)
+   else
+    if asnum(expr)<>0 then
+     returned:=asnum(returned)/asnum(expr)
+    else
+     returned:=NAN
+    end-if
+   end-if
+  end-do
+end-function
+
+!**********************************
+!* Unary multiplicative expression
+!**********************************
+function eval_mult_uexpr(ctx:EvalCtx):RValue
+ case ctx.current.code of
+  TK_PLUS:
+   do
+    next_token(ctx)
+    returned:=eval_mult_expr(ctx)
+   end-do
+  TK_MINUS:
+   do
+    next_token(ctx)
+    returned:=-asnum(eval_mult_expr(ctx))
+   end-do
+  else
+   returned:=eval_simple_aterm(ctx)
+ end-case
+end-function
+
+!*************************
+!* Simple arithmetic term
+!*************************
+function eval_simple_aterm(ctx:EvalCtx):RValue
+ case ctx.current.code of
+  TK_STRING,TK_NUMBER:
+   do
+    returned:=ctx.current.value
+    next_token(ctx)
+   end-do
+  TK_PAROPEN:
+   do
+    next_token(ctx)
+    returned:=eval_log_expr(ctx)
+    if ctx.current.code<>TK_PARCLOSE then
+     fwriteln(getfid(F_ERROR),formattext(ctx.fmterr,ctx.lnum,ctx.fname,
+        formattext(_("Expecting `)' instead of token `%s' (position %d)"),ctx.current.value,ctx.current.col)))
+     returned:=0.0
+     ctx.status:=1
+    else
+     next_token(ctx)
+    end-if
+   end-do
+  else
+   fwriteln(getfid(F_ERROR),formattext(ctx.fmterr,ctx.lnum,ctx.fname,
+        formattext(_("Unexpected token `%s' (position %d)"),ctx.current.value,ctx.current.col)))
+   returned:=0.0
+   ctx.status:=1
+ end-case
+end-function
+
+!****************************
+!* Advance to the next token
+!****************************
+procedure next_token(ctx:EvalCtx)
+ if ctx.current.code<>TK_EOF then
+  ctx.curndx+=1
+  ctx.current:=ctx.lst(ctx.curndx)
+ end-if
+end-procedure
+
+!**********************************************************
+!* Return current token code and advance to the next token
+!**********************************************************
+function get_token(ctx:EvalCtx):integer
+ returned:=ctx.current.code
+ next_token(ctx)
+end-function
+
+!***************************************
+!* Return a boolean value from a RValue
+!***************************************
+function asbool(a:RValue):boolean
+ if a is boolean then
+  returned:=a.boolean
+ elif a is real then
+  returned:=a.real<>0
+ elif a is text then
+  returned:=a.text.size>0
+ ! else returned:=false
+ end-if
+end-function
+
+!*****************************************
+!* Return a numerical value from a RValue
+!*****************************************
+function asnum(a:RValue):real
+ if a is boolean or a is real then
+  returned:=real(a)
+ else
+  returned:=parsereal(a.text,1)
+ end-if
+end-function
+
+!************************************************
+!* Make sure 2 RValue are both real or both text
+!************************************************
+procedure synctypes(a:RValue,b:RValue)
+ if a.typeid<>b.typeid then
+  if a is text then
+   b:=text(b)
+  elif b is text then
+   a:=text(a)
+  else
+   if a is boolean: a:=real(a)
+   if b is boolean: b:=real(b)
+  end-if
+ else
+  if a is boolean: a:=real(a)
+  if b is boolean: b:=real(b)
+ end-if
+end-procedure
+end-package

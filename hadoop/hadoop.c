@@ -26,7 +26,7 @@ gcc -fPIC -Wall -I${XPRESSDIR}/include -I${JAVA_HOME}/include -I${JAVA_HOME}/inc
 #define XPRM_NICOMPAT 3004002	/* Compatibility level: Mosel 3.4.2 */
 #include "xprm_ni.h"
 
-#include "mmsystem.h"
+#include "mosel/mmsystem.h"
 #include "jni.h"
 #include "hdfs.h"
 

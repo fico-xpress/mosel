@@ -1,0 +1,2053 @@
+(!******************************************************
+  File mmpp.mos
+  `````````````
+  A simple macro processor
+
+  author: Y. Colombani
+
+  (c) Copyright 2026 Fair Isaac Corporation
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+
+*******************************************************!)
+model mmpp
+version 0.0.1
+uses 'mmsystem','mmreflect','deploy'
+imports 'simpleval'
+
+declarations
+ MAXRECURS=100                  ! Maximum recursion depth
+ MAXRANGE=100                   ! Maximum number of elements in a range
+ MAXSTACK=1000                  ! Maximum number of local definitions
+ MMPP="MMPP"                    ! Program name for errors
+ EVALFMT=MMPP+": E-510 at line %d of `%s': %s." ! Error line for evaluator
+
+ IStream=record                 ! Current status of an input stream
+           fname:text
+           line:integer         ! Line count
+           col:integer          ! Last saved postion in buffer
+           nexteol:integer      ! Position of next \n in buffer
+           buf:text
+         end-record
+ files:list of IStream          ! Stack of open files
+ curfile:IStream                ! Current file
+
+ Filepos=record
+           fname:text
+           line:integer
+         end-record
+ stfpos:list of Filepos
+ savedfpos:Filepos              ! Saved position from init file
+
+                                ! Expansion mode
+ EM_NORMAL=0
+ EM_ARGS=  1 ! in macro argument
+ EM_INDEF= 2 ! in macro definition
+
+                                ! Valid characters for identifiers
+ IDVALID1st=SYS_CCLASS_ALPHA+SYS_CCLASS_USCORE+SYS_CCLASS_NOASCII
+ IDVALID=IDVALID1st+SYS_CCLASS_DIGIT
+
+                                ! Data for $sysinfo
+ SYSINFO={'name','version','release','proc','arch','node','ram','endian','pid'}
+ sysopt:array(SYSINFO) of integer
+
+                                ! Type of a builtin macro/function
+ Expander=function (l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ fctnames:set of string
+ builtins:array(fctnames) of Expander
+
+ Refarg=record                  ! Parameter reference in a macro
+        ta:textarea
+        n:integer
+       end-record
+
+ Macro=record                   ! A macro
+        name:string
+        nbargs:integer
+        vararg:boolean
+        body:text
+        refargs:list of Refarg
+        fname:text
+        line:integer
+        multiline:boolean
+       end-record
+ macros:hashmap array(macnames:set of string) of list of Macro
+ macstack:list of list of Macro
+
+ IfBlock=record                 ! A block in a $if construct
+        cond:text
+        begb,endb:integer
+        fname:text
+        line:integer
+       end-record
+
+ incdirs:list of text           ! Include directories
+ nbrecurs:integer               ! Recursivity counter
+ nberrors:integer               ! Number of errors
+ errstream:integer              ! Err stream number
+
+ synclines:boolean              ! Whether to produce #line lines
+ maxrecurs:integer              ! Nesting limit (MAXRECURS)
+ maxrange:integer               ! List size limit (MAXRANGE)
+ maxstack:integer               ! Macro stack limit (MAXSTACK)
+ initfile:string                ! File to process before main file
+ infile:string                  ! Input file
+ outfile:string                 ! Output file
+
+ public bufout:text
+
+! Prototypes
+ procedure showbanner
+ procedure showhelp(full:boolean)
+ function basename(f:text):text
+ procedure load_builtins
+ function addmacro(arg:text):boolean
+ procedure processfile(finput:text,foutput:text)
+ function openfile(fname:text,savecol:integer):boolean
+ function readmore(samefile:boolean):integer
+ procedure updateline(c:integer)
+ function insertmacro(lsm:list of Macro,m:Macro,cond:boolean):boolean
+ function newmacro(name:text,nbargs:integer,vararg:boolean,body:text,fname:text,line:integer,cond:boolean):boolean
+ procedure delmacro(name:string)
+ procedure delmacro(name:string,nbargs:integer,vararg:boolean)
+ function parse_macroref(l:text,s:integer,loc:textarea,name:text,args:list of text):boolean
+ function parseargs(l:text,c:integer,loc:textarea,name:text,args:list of text):boolean
+ function parsenbargs(l:text,varags:any):integer
+ function isidentvalid(id:text):boolean
+ function geteol(l:text,s:integer):text
+ procedure cleareol(l:text,s:integer)
+ function skipeol(l:text,s:integer):integer
+ function prev_nonspace(l:text,s:integer):integer
+ function getlinestart(l:text,s:integer):integer
+ procedure disperror(errcode:integer,args:...)
+ procedure invalidargs(fname:string)
+ procedure invalidctx(fname:string)
+ procedure dumpdef(name:string)
+ procedure flushfile(f:IStream,fout:integer)
+ function expand(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ function resasbool(res:any):boolean
+ function getblock(start:integer,bname:string,body:text,ifloc:textarea):boolean
+ function getifblock(start:integer,cond:text,blks:list of IfBlock,ifloc:textarea):boolean
+ function invalid_use(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+end-declarations
+
+ load_builtins
+ errstream:=getfid(F_ERROR)
+
+ if argc=2 and argv(2)="-V" then
+  showbanner
+  exit(0)
+ elif argc=2 and argv(2)="-h" then
+  showbanner
+  showhelp(true)
+  exit(0)
+ elif argc<2 then
+  showbanner
+  showhelp(false)
+  exit(1)
+ else
+  argi:=2
+  while(argi<=argc) do
+   if argv(argi)='-s' then
+    synclines:=true
+   elif argv(argi)='-r' then
+    argi+=1
+    if argi>argc then
+     fwriteln_(errstream,"Missing argument for -r option")
+     exit(1)
+    else
+     initfile:=argv(argi)
+    end-if
+   elif argv(argi)='-o' then
+    argi+=1
+    if argi>argc then
+     fwriteln_(errstream,"Missing argument for -o option")
+     exit(1)
+    else
+     outfile:=argv(argi)
+    end-if
+   elif argv(argi)='-L' then
+    argi+=1
+    if argi>argc then
+     fwriteln_(errstream,"Missing argument for -L option")
+     exit(1)
+    else
+     maxrecurs:=parseint(argv(argi),1)
+     if maxrecurs<0: maxrecurs:=0
+    end-if
+   elif argv(argi)='-LS' then
+    argi+=1
+    if argi>argc then
+     fwriteln_(errstream,"Missing argument for -LS option")
+     exit(1)
+    else
+     maxstack:=parseint(argv(argi),1)
+     if maxstack<0: maxstack:=0
+    end-if
+   elif argv(argi)='-LR' then
+    argi+=1
+    if argi>argc then
+     fwriteln_(errstream,"Missing argument for -LR option")
+     exit(1)
+    else
+     maxrange:=parseint(argv(argi),1)
+     if maxrange<0: maxrange:=0
+    end-if
+   elif startswith(argv(argi),'-I') then
+    if getsize(argv(argi))>2 then
+     incdirs+=[copytext(argv(argi),3,getsize(argv(argi)))]
+    end-if
+   elif startswith(argv(argi),'-D') or startswith(argv(argi),'-U') then
+    if addmacro(argv(argi)): exit(1)
+   elif getchar(argv(argi),1)=getchar('-') and getsize(argv(argi))>1 then
+    fwriteln_(errstream,"Option ",argv(argi)," ignored")
+   elif infile="" then
+    infile:=argv(argi)
+   else
+    fwriteln_(errstream,"Input file already defined (option '",argv(argi),"' ignored)")
+   end-if
+   argi+=1
+  end-do
+
+  if infile='' then
+   fwriteln_(errstream,"No input file specified.")
+   exit(1)
+  else
+   savedfpos.fname:=infile
+   savedfpos.line:=0
+   if initfile<>"": processfile(initfile,"null:")
+   if nberrors=0: processfile(infile,outfile)
+   exit(if(nberrors>0,1,0))
+  end-if
+ end-if
+
+!+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+!*********************************
+!* Display program banner
+!*********************************
+procedure showbanner
+ writeln("FICO Xpress ",basename(argv(1))," v",getparam("model_version"))
+ writeln("(c) Copyright Fair Isaac Corporation 2026. All rights reserved")
+ writeln(_("Link date"),": ",getparam("parser_date")," ",getparam("parser_time"))
+end-procedure
+
+!*********************************
+!* Display a help message
+!*********************************
+procedure showhelp(full:boolean)
+ declarations
+  anames:set of string
+  ann:dynamic array(anames) of string
+ end-declarations
+ writeln_("\nUsage: ",argv(1)," [-V|-h]")
+ writeln_("Usage: ",argv(1)," [-Idir] [-Dname[=val]] [-Uname] [-s] [-L lim] [-LS lim] [-LR lim]\n      ",' '*getsize(argv(1)),"  [-r file] [-o file] input\n")
+ write(formattext(_(`
+Process the file 'input' (use '-' for default input stream)
+  -V      display version information and exit
+  -h      display help and exit
+  -Idir   add 'dir' to the list of paths for inclusion
+  -Dname[=val] define macro 'name' with value 'val' (empty by default)
+  -Uname  undefine macro 'name'
+  -s      generate '#line NUM "FILE"' lines
+  -L lim  set nesting limit to 'lim' (default:%d)
+  -LS lim set macro stack limit to 'lim' (default:%d)
+  -LR lim set maximum size for lists to 'lim' (default:%d)
+  -r file process file 'file' before input (no output)
+  -o file save output to 'file' (default: output stream)
+`),maxrecurs,maxstack,maxrange))
+ if full then
+  writeln_("\nBuiltins:")
+  toshow:=sum(n in fctnames| not startswith(n,'_')) [n]
+  qsort(SYS_UP,toshow)
+  forall(n in toshow) do
+   reset(ann)
+   getannotations('exp_'+n,"help",anames,ann)
+   if exists(ann("help.syn")) and exists(ann("help.txt")) then
+    l:=splittext(ann("help.syn"),'\n')
+    forall(j in 1..l.size-1)
+     writeln(" ",l(j))
+    write(" ",l(l.size))
+    k:=getsize(l(l.size))
+    if k<16: write(' '*(16-k))
+    writeln(": ",ann("help.txt"))
+   end-if
+  end-do
+ end-if
+end-procedure
+
+!**********************************************************************
+!* Extract the basename of a path (i.e. strip directory and extension)
+!**********************************************************************
+function basename(f:text):text
+ returned:=pathsplit(SYS_FNAME,f)
+ dummy:=pathsplit(SYS_EXTN,returned,returned)
+end-function
+
+!**********************************************************
+! Load the predefined functions and other initialisations
+!**********************************************************
+procedure load_builtins
+ declarations
+  fctv:any
+  allids:list of string
+ end-declarations
+ getallidents(allids)
+ forall(id in allids| startswith(id,'exp_') and
+                      findident(id,fctv,Expander.id)>0)
+   builtins(substr(id,5,id.size)):=->fctv.Expander
+ builtins('elif'):=->invalid_use
+ builtins('else'):=->invalid_use
+ builtins('end'):=->invalid_use
+ finalise(fctnames)
+ sysopt::(['name','version','release','proc','arch','node','ram','endian','pid'])[SYS_NAME,SYS_VER,SYS_REL,SYS_PROC,SYS_ARCH,SYS_NODE,SYS_RAM,SYS_ENDIAN,SYS_PID]
+ maxrecurs:=MAXRECURS
+ maxrange:=MAXRANGE
+ maxstack:=MAXSTACK
+ outfile:="-"
+end-procedure
+
+!**************************************************
+!* Try to add/delete a macro from the command line
+!**************************************************
+function addmacro(arg:text):boolean
+ declarations
+  body:text
+ end-declarations
+ if arg.size>=3 then
+  eql:=findtext(arg,"=",3)
+  tmn:=copytext(arg,3,if(eql=0,arg.size,eql-1))
+  mn:=string(tmn)
+  if not isidentvalid(tmn) then
+   fwriteln_(errstream,"Invalid identifier for a macro definition (",mn,")")
+   returned:=true
+  elif getchar(arg,2)=getchar('U') then
+   delmacro(mn)
+  else
+   if eql>0: body:=copytext(arg,eql+1,MAX_INT)
+   macros(mn):=[Macro(.name:=mn,.body:=body)]
+  end-if
+ end-if
+end-function
+
+!***************************
+!* Process the current file
+!***************************
+procedure processfile(finput:text,foutput:text)
+ declarations
+  loc:textarea
+  name:text
+  args:list of text
+  nbiter,prev_c:integer
+ end-declarations
+
+ if foutput<>'-' then
+  setparam("ioctrl",true)
+  fopen(foutput,F_OUTPUT)
+  setparam("ioctrl",false)
+  if getparam("iostatus")<>0 then
+   disperror(502,formattext(_("Failed to open output file `%s'"),foutput))
+  else
+   outstream:=getfid(F_OUTPUT)
+  end-if
+ else
+  outstream:=getfid(F_OUTPUT)
+ end-if
+
+ if openfile(finput,-1) then
+  curfile.fname:=savedfpos.fname
+  curfile.line:=savedfpos.line
+  if synclines then
+   curfile.buf:=formattext("#line %d %s\n",curfile.line+1,quote(curfile.fname,1,0))
+   c:=curfile.buf.size
+  end-if
+  repeat
+   if curfile.buf="" then
+    c:=readmore(false)
+    if c<0: break
+   end-if
+   c:=findtext(curfile.buf,"$",c)
+   if c<=0 then
+    flushfile(curfile,outstream)
+    prev_c:=0
+   else
+    if c>curfile.nexteol: updateline(c)
+    if parse_macroref(curfile.buf,c,loc,name,args) then
+     c:=expand(curfile.buf,loc,string(name),args,EM_NORMAL)
+     if curfile.nexteol<>curfile.buf.size: curfile.nexteol:=findtext(curfile.buf,"\n",c)
+     if c=prev_c then
+      nbiter+=1
+      if nbiter>=maxrecurs then
+       disperror(500,formattext(_("Maximum recursion depth reached (%d)"),maxrecurs))
+       c:=loc.succ
+       nbiter:=0
+      end-if
+     else
+      nbiter:=0
+      prev_c:=c
+     end-if
+    else
+     c+=1
+    end-if
+   end-if
+  until false
+ end-if
+ reset(stfpos)
+ if foutput<>'-': fclose(F_OUTPUT)
+end-procedure
+
+!********************
+!* Process a buffer
+!********************
+procedure processbuf(buf:text,expmode:integer)
+ declarations
+  loc:textarea
+  name:text
+  args:list of text
+  nbiter,prev_c:integer
+ end-declarations
+ c:=1
+ repeat
+  c:=findtext(buf,"$",c)
+  if c>0 then
+   if parse_macroref(buf,c,loc,name,args) then
+    c:=expand(buf,loc,string(name),args,expmode)
+    if c=prev_c then
+     nbiter+=1
+     if nbiter>=maxrecurs then
+      disperror(500,formattext(_("Maximum recursion depth reached (%d)"),maxrecurs))
+      c:=loc.succ
+      nbiter:=0
+     end-if
+    else
+     nbiter:=0
+     prev_c:=c
+    end-if
+   else
+    c+=1
+   end-if
+  end-if
+ until c<=0
+end-procedure
+
+
+!***************************
+!* Process a macro argument
+!***************************
+procedure processarg(buf:text)
+ processbuf(buf,EM_ARGS)
+end-procedure
+
+!***********************************
+!* Process all arguments of a macro
+!***********************************
+procedure processarg(args:list of text)
+ forall(a in args)
+  processbuf(a,EM_ARGS)
+end-procedure
+
+!***************************
+!* Process an if condition
+!***************************
+procedure processifcond(b:IfBlock)
+ savline:=curfile.line; savfname:=curfile.fname
+ curfile.line:=b.line-1; curfile.fname:=b.fname
+ processarg(b.cond)
+ curfile.line:=savline; curfile.fname:=savfname
+end-procedure
+
+!***********************
+!* Switch to a new file
+!***********************
+function openfile(fname:text,savecol:integer):boolean
+ if files.size>=maxrecurs then
+  disperror(500,formattext(_("Maximum nested inclusions reached (%d)"),maxrecurs))
+ elif fname.size>0 then
+  if fname<>'-' and 
+     getchar(fname,1) not in {getchar('/'),getchar('\'),getchar('.')} then
+   forall(d in incdirs|bittest(getfstat(d+'/'+fname),SYS_TYP)=SYS_REG) do
+    if d<>'.': fname:=d+'/'+fname
+    break
+   end-do
+  end-if
+  localsetparam("ioctrl",true)
+  fopen(if(fname<>'-',fname,text("sysfd:0")),F_INPUT)
+  if getparam("iostatus")=0 then
+    curfile.col:=savecol
+    files+=[IStream(curfile)]
+   reset(curfile)
+   curfile.fname:=fname
+   returned:=true
+  else
+   disperror(502,formattext(_("Failed to open file `%s'"),fname))
+  end-if
+ else
+  disperror(502,formattext(_("Failed to open file `%s'"),fname))
+ end-if
+end-function
+
+!*********************************************************
+!* Append the next line of the current file to the buffer
+!*********************************************************
+function readmore(samefile:boolean):integer
+ declarations
+  t:text
+ end-declarations
+
+ repeat
+  if readtextline(t)>0 then
+   returned:=curfile.buf.size+1
+   curfile.col:=returned
+   curfile.buf+=t
+   curfile.line+=1
+   curfile.nexteol:=curfile.buf.size
+  elif samefile then
+   returned:=-1
+  else
+   fclose(F_INPUT)
+   if files.size>1 then
+    curfile:=cutlast(files)
+    if curfile.col<curfile.buf.size then
+     returned:=curfile.col
+    ! else returned:=0
+    end-if
+   else
+    reset(files)
+    returned:=-1
+   end-if
+  end-if
+ until returned<>0
+end-function
+
+!*****************************************
+!* Update line count of the current file
+!*****************************************
+procedure updateline(c:integer)
+ l:=curfile.nexteol
+ while (l>0 and l<c) do
+  curfile.line+=1
+  l:=findtext(curfile.buf,"\n",l+1)
+ end-do
+ curfile.nexteol:=if(l>0,l,curfile.buf.size)
+end-procedure
+
+!*************************************************
+!* Try to insert a new macro in an existing list
+!*************************************************
+function insertmacro(lsm:list of Macro,m:Macro,cond:boolean):boolean
+ returned:=true
+ forall(km in lsm)
+  if km.nbargs=m.nbargs or
+     (km.nbargs>m.nbargs and m.vararg) or
+     (km.nbargs<m.nbargs and km.vararg) then
+   returned:=false
+   if not cond: disperror(503,formattext(_("Trying to redefine `%s'"),m.name))
+   break
+  end-if
+ if returned then
+  lsm+=[m]
+ elif cond then         ! if conditional definition simply ignore new def
+  returned:=true
+ end-if
+end-function
+
+!**********************
+!* Define a new macro
+!**********************
+function newmacro(name:text,nbargs:integer,vararg:boolean,body:text,fname:text,line:integer,cond:boolean):boolean
+ declarations
+  m:Macro
+  mp:array(0..0) of textarea
+ end-declarations
+ mname:=string(name)
+ if mname in fctnames then
+  disperror(503,formattext(_("Trying to redefine `%s'"),mname))
+ else
+  m.name:=mname
+  m.nbargs:=nbargs
+  m.vararg:=vararg
+  m.body:=body
+  m.fname:=fname
+  m.line:=line
+  m.multiline:=findtext(body,"\n",1)>0
+  s:=1
+  while (regmatch(body,'\$(([0-9][0-9]*)|[*#])',s,REG_EXTENDED,mp)) do
+   c:=getchar(body,mp(0).start+1)
+   if c=getchar("*") then
+    n:=-1
+   elif c=getchar("#") then
+    n:=-2
+   else
+    n:=parseint(body,mp(0).start+1)
+    if n>nbargs and not vararg then
+     disperror(504,formattext(_("Invalid argument reference %d in macro '%s' (ignored)"),n,name))
+    end-if
+   end-if
+   m.refargs+=[Refarg(.ta:=mp(0),.n:=n)]
+   s:=mp(0).succ
+  end-do
+  if exists(macros(mname)) then
+   returned:=insertmacro(macros(mname),m,cond)
+  else
+   returned:=true
+   macros(mname):=[m]
+  end-if
+ end-if
+end-function
+
+!**********************************
+!* Delete all versions of a macro
+!**********************************
+procedure delmacro(name:string)
+ if exists(macros(name)): delcell(macros(name))
+end-procedure
+
+!****************************************
+!* Delete a specific version of a macro
+!****************************************
+procedure delmacro(name:string,nbargs:integer,vararg:boolean)
+ if exists(macros(name)) then
+   cnt:=0
+   found:=or(m in macros(name),cnt as counter) (m.nbargs=nbargs and m.vararg=vararg)
+   if found then
+    if macros(name).size=1 then
+     delcell(macros(name))
+    else
+     asproc(cutelt(macros(name),cnt))
+    end-if
+   end-if
+ end-if
+end-procedure
+
+!***************************
+!* Parse a macro reference
+!***************************
+! The character at position 's' is expected to be a '$'
+function parse_macroref(l:text,s:integer,loc:textarea,name:text,args:list of text):boolean
+ reset(name)
+ reset(args)
+ loc.start:=s
+ loc.succ:=s
+ c:=s+1
+ cc:=getcharclass(l,c)
+ if bittest(cc,IDVALID1st)<>0 then      ! $name(args)
+  repeat
+   c+=1
+   cc:=getcharclass(l,c)
+  until bittest(cc,IDVALID)=0
+  name:=copytext(l,s+1,c-1)
+  if getchar(l,c)=getchar("(") then
+   returned:=parseargs(l,c,loc,name,args)
+  else
+   returned:=true
+   loc.succ:=c
+  end-if
+ elif getchar(l,c)=getchar("(") then    ! $(args)
+  returned:=parseargs(l,c,loc,name,args)
+ ! else: '$' followed by a digit or any other character: ignore it
+ end-if
+end-function
+
+!***************************************
+!* Get the list of arguments of a macro
+!***************************************
+function parseargs(l:text,c:integer,loc:textarea,name:text,args:list of text):boolean
+ nbc:=1
+ c+=1
+ starg:=c
+ while(nbc>=1 and c<=l.size) do
+  cv:=getchar(l,c)
+  if cv=getchar("(") then
+   nbc+=1
+  elif cv=getchar(")") then
+   nbc-=1
+   if nbc=0 then
+    loc.succ:=c+1
+    args+=[copytext(l,starg,c-1)]
+    returned:=true
+    break
+   end-if
+  elif nbc=1 and cv=getchar(",") then
+   args+=[copytext(l,starg,c-1)]
+   starg:=c+1
+  end-if
+  c+=1
+ end-do
+ if not returned then
+  disperror(505,formattext(_("Unfinished macro reference for `%s' (ignored)"),name))
+ end-if
+end-function
+
+!*********************************************
+!* Parse the number of arguments for a macro
+!*********************************************
+function parsenbargs(l:text,varags:any):integer
+ declarations
+  pctx:parsectx
+ end-declarations
+
+ if l="" or not getcharclass(l,1)=SYS_CCLASS_DIGIT then
+  returned:=-1
+ else
+  pctx.endparse:=1
+  returned:=parseint(l,pctx)
+  if pctx.endparse=l.size and getchar(l,pctx.endparse)=getchar('+') then
+   varags:=true
+  elif pctx.endparse<>l.size+1 then
+   returned:=-1
+  else
+   varags:=false
+  end-if
+ end-if
+end-function
+
+!****************************************
+!* Check whether an identifier is valid
+!****************************************
+function isidentvalid(id:text):boolean
+ if id<>"" and bittest(getcharclass(id,1),IDVALID1st)<>0 then
+  returned:=and(i in 2..id.size) bittest(getcharclass(id,i),IDVALID)<>0
+ end-if
+end-function
+
+!****************************************************
+!* Get the end of the line from a specified location
+!****************************************************
+function geteol(l:text,s:integer):text
+ if getcharclass(l,s)=SYS_CCLASS_SPACE: s+=1
+ edef:=findtext(l,"\n",s)
+ if s<edef: returned:=copytext(l,s,edef-1)
+end-function
+
+!**************************
+!* Clear the end of a line
+!**************************
+procedure cleareol(l:text,s:integer)
+ ed:=findtext(l,"\n",s)
+ deltext(l,s,if(ed>0,ed,l.size))
+end-procedure
+
+!*************************
+!* Skip the end of a line
+!*************************
+function skipeol(l:text,s:integer):integer
+ returned:=findtext(l,"\n",s)
+ if returned<s then
+  returned:=l.size
+ else
+  returned+=1
+ end-if
+end-function
+
+!*******************************************
+!* Find first non-blank preceding character
+!*******************************************
+function prev_nonspace(l:text,s:integer):integer
+ repeat
+  s-=1
+ until s<1 or getchar(l,s) not in {9,12,32}   ! TK_TAB,TK_FF,TK_SPACE
+ returned:=s+1
+end-function
+
+!**************************************
+!* Try to find the beginning of a line
+!**************************************
+function getlinestart(l:text,s:integer):integer
+ returned:=s
+ while(returned>1)
+  if getchar(l,s)=getchar("\n") then
+   break
+  else
+   returned-=1
+  end-if
+end-function
+
+!***********************************************
+!* Display an error message with file/line info
+!***********************************************
+procedure disperror(errcode:integer,args:...)
+  if files.size>0 then
+   fwriteln_(errstream,MMPP,": E-",errcode," at line ",curfile.line," of `",curfile.fname,"': ",jointext(args,''),".")
+  else
+   fwriteln_(errstream,MMPP,": E-",errcode,": ",jointext(args,''),".")
+  end-if
+  nberrors+=1
+end-procedure
+
+!************************
+!* Error "invalid args"
+!************************
+procedure invalidargs(fname:string)
+ disperror(506,formattext(_("Invalid arguments for '%s'"),fname))
+end-procedure
+
+!**************************
+!* Not in a macro argument
+!**************************
+procedure invalidctx(fname:string)
+ disperror(507,formattext(_("'%s' cannot be used in the current context"),fname))
+end-procedure
+
+!**********************************************
+!* Send the definition of a macro to errstream
+!**********************************************
+procedure dumpdef(name:string)
+ if name in fctnames then
+  fwriteln_(errstream,"++ Macro `",name,"' is an internal procedure.")
+ elif not exists(macros(name)) then
+  fwriteln_(errstream,"++ Macro `",name,"' is not defined.")
+ else
+  forall(m in macros(name)) do
+   if m.nbargs>0 then
+    fwrite_(errstream,"++ Macro `",name,"(",m.nbargs,if(m.vararg,'+',''),")'")
+   else
+    fwrite_(errstream,"++ Macro `",name,"'")
+   end-if
+   fwriteln(errstream,"[",m.fname,",",m.line,"]:")
+   fwriteln(errstream,"<<",m.body,">>")
+  end-do
+ end-if
+end-procedure
+
+!*************************
+!* Flush buffer of a file
+!*************************
+procedure flushfile(f:IStream,fout:integer)
+  if f.buf.size>0 then
+   fwrite(fout,f.buf)
+   reset(f.buf)
+  end-if
+end-procedure
+
+!******************************************
+!* A version of replacetext with an offset
+!******************************************
+function changetext(adv:integer,body:text,chg:text,loc:textarea):integer
+ oldlen:=body.size
+ if adv=0 then
+  replacetext(body,chg,loc)
+ else
+  replacetext(body,chg,loc.start+adv,loc.succ+adv-1)
+ end-if
+ returned:=body.size-oldlen+adv
+end-function
+
+!******************
+!* Macro expansion
+!******************
+function expand(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ nbrecurs+=1
+ if nbrecurs>=maxrecurs then
+  disperror(500,formattext(_("Maximum recursion depth reached (%d)"),maxrecurs))
+  returned:=loc.succ
+ else
+  while (name='' and args.size>0) do
+   processarg(args(1))
+   name:=string(cutfirst(args))
+  end-do
+
+  if name in fctnames then
+   returned:=builtins(name)(l,loc,name,args,expmode)
+   found:=true
+  elif exists(macros(name)) then
+   returned:=loc.start
+   processarg(args)
+   forall(m in macros(name))
+    if m.nbargs=args.size or (m.nbargs<=args.size and m.vararg) then
+     body:=m.body
+     if expmode=EM_NORMAL and synclines and m.multiline then
+      c:=getlinestart(l,loc.start)
+      if curfile.fname=m.fname then
+       prefix:=formattext("#line %d\n",m.line)
+       suffix:=formattext("\n#line %d",curfile.line+1)
+      else
+       prefix:=formattext("#line %d %s\n",m.line,quote(m.fname,1,0))
+       suffix:=formattext("\n#line %d %s",curfile.line+1,quote(curfile.fname,1,0))
+      end-if
+      inserttext(l,prefix,c)
+      loc.start:=loc.start+prefix.size
+      loc.succ:=loc.succ+prefix.size
+      c:=findtext(l,"\n",loc.succ)
+      if c>0 then
+       inserttext(l,suffix,c)
+       curfile.line-=1
+      end-if
+     end-if
+     adv:=0
+     forall(r in m.refargs)
+       if r.n=-1 then
+        adv:=changetext(adv,body,jointext(args,' '),r.ta)
+       elif r.n=-2 then
+        adv:=changetext(adv,body,text(args.size),r.ta)
+       elif r.n=0 then
+        adv:=changetext(adv,body,name,r.ta)
+       elif r.n<=args.size then
+        adv:=changetext(adv,body,args(r.n),r.ta)
+       else
+        ! invalid reference => delete
+        adv:=changetext(adv,body,'',r.ta)
+       end-if
+     replacetext(l,body,loc)
+     found:=true
+     break;
+    end-if
+  ! else notfound:=false
+  end-if
+  if not found then
+   disperror(508,formattext(_("Macro '%s' not found"),name))
+   returned:=loc.succ
+  end-if
+ end-if
+ nbrecurs-=1
+end-function
+
+!*****************************************
+!* Get the boolean value of an evaluation
+!*****************************************
+function resasbool(res:any):boolean
+ if res is text then
+  returned:=res.text.size<>0
+ else
+  returned:=res.real<>0
+ end-if
+end-function
+
+!****************************************
+!* Import the body of a multi-line block
+!****************************************
+function getblock(start:integer,bname:string,body:text,defloc:textarea):boolean
+ declarations
+  loc:textarea
+  name:text
+  args:list of text
+ end-declarations
+ nbnested:=0          ! Number of nested open 'define()' blocks
+ lstart:=curfile.line ! Line where started the block
+ start:=skipeol(curfile.buf,start)
+ c:=start
+ name_start:=bname+'('
+ name_end:='end('+bname+')'
+ len_end:=name_end.size+1
+ lsav:=curfile.line+1
+ nsav:=curfile.fname
+ repeat
+  repeat
+   c2:=findtext(curfile.buf,"$",c)
+   if c2=0 then
+    c:=readmore(true)
+    if c<=0: c2:=-1
+   end-if
+  until c2<>0
+  if c2>0 then                          ! Found a macro
+   c:=c2
+   if startswith(curfile.buf,name_start,c+1) and parse_macroref(curfile.buf,c,loc,name,args) then
+    c:=loc.succ
+    nbnested+=1                         ! if 'bname(' found => inc nested
+   elif nbnested>0 then                 ! nested>0 => look only for 'end(bname)'
+    if startswith(curfile.buf,name_end,c+1) then
+     c+=len_end
+     nbnested-=1                        ! when found => dec nested
+    else
+     c+=1
+    end-if
+   elif startswith(curfile.buf,name_end,c+1) then! end(bname) without nesting
+    body:=formattext("$(_macin,%s,%d)",nsav,lsav)+
+          copytext(curfile.buf,start,prev_nonspace(curfile.buf,c)-2)+
+          "$(_macout)"
+    defloc.start:=prev_nonspace(curfile.buf,defloc.start)
+    defloc.succ:=skipeol(curfile.buf,c+len_end)
+    returned:=true
+    break
+   else
+    c+=1
+   end-if
+  else
+   disperror(511,formattext(_("End of file reached while reading an `%s' block starting at line %d"),bname,lstart))
+   defloc.succ:=curfile.buf.size
+   break
+  end-if
+ until c<=0
+end-function
+
+!************************************
+!* Import all parts of an "if" block
+!************************************
+function getifblock(start:integer,cond:text,blks:list of IfBlock,ifloc:textarea):boolean
+ declarations
+  loc:textarea
+  name:text
+  args:list of text
+ end-declarations
+ state:=1    ! 1:in "then"/"elif", 2:after "else" (last block)
+ nbnested:=0 ! Number of nested open 'if()' blocks
+ lstart:=curfile.line ! Line where started the block
+ start:=skipeol(curfile.buf,start)
+ lsav:=curfile.line+1
+ nsav:=curfile.fname
+ c:=start
+ repeat
+  repeat
+   c2:=findtext(curfile.buf,"$",c)
+   if c2=0 then
+    c:=readmore(true)
+    if c<=0: c2:=-1
+   end-if
+  until c2<>0
+  if c2>0 then                          ! Found a macro
+   c:=c2
+   if startswith(curfile.buf,"if ",c+1) then
+    c+=4
+    nbnested+=1                         ! 'if' => inc nested
+   elif nbnested>0 then                 ! nested>0 => look only for 'end(if)'
+    if startswith(curfile.buf,"end(if)",c+1) then
+     c+=8
+     nbnested-=1                        ! when found => dec nested
+    else
+     c+=1
+    end-if
+   elif state=1 and                     ! found 'else' or 'elif '
+        (startswith(curfile.buf,"else",c+1) or
+         startswith(curfile.buf,"elif ",c+1)) and
+        parse_macroref(curfile.buf,c,loc,name,args) and
+        args.size=0 then
+    endblk:=prev_nonspace(curfile.buf,c)-1
+    if name="elif" then ! case of 'elif' => new block+cond
+     blks+=[IfBlock(.cond:=cond,.begb:=start,.endb:=endblk,.fname:=nsav,.line:=lsav)]
+     cond:=geteol(curfile.buf,loc.succ)
+     start:=skipeol(curfile.buf,loc.succ)
+     lsav:=curfile.line+1
+     nsav:=curfile.fname
+     c:=start
+    elif name="else" then ! case of 'else' => new block no cond
+     blks+=[IfBlock(.cond:=cond,.begb:=start,.endb:=endblk,.fname:=nsav,.line:=lsav)]
+     cond:=text(1)
+     start:=skipeol(curfile.buf,loc.succ)
+     lsav:=curfile.line+1
+     nsav:=curfile.fname
+     state:=2                           ! after 'else' only 'end(if)' is allowed
+     c:=loc.succ
+    else
+     c:=loc.succ
+    end-if
+   elif startswith(curfile.buf,"end(if)",c+1) then    ! end(if) without nesting
+    endblk:=prev_nonspace(curfile.buf,c)-1
+    blks+=[IfBlock(.cond:=cond,.begb:=start,.endb:=endblk,.fname:=nsav,.line:=lsav)] ! => end of the block
+    ifloc.start:=prev_nonspace(curfile.buf,ifloc.start)
+    ifloc.succ:=skipeol(curfile.buf,c+8)
+    returned:=true
+    break
+   else
+    c+=1
+   end-if
+  else
+   disperror(511,formattext(_("End of file reached while reading an `if' block starting at line %d"),lstart))
+   ifloc.succ:=curfile.buf.size
+   break
+  end-if
+ until c<=0
+end-function
+
+!**********************************************
+!* Function used outside of a specific context
+!**********************************************
+function invalid_use(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ disperror(512,formattext(_("Invalid use of `%s'"),name))
+ returned:=loc.succ
+end-function
+
+!+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+! Builtins
+!+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+! All routines implementing a predefined operator are prefixed with "exp_"
+! and have the same signature:
+!   l:text        buffer being processed
+!   loc:textarea  region including the macro reference
+!   name:string   name of the macro to process
+!   args:list of text     list of arguments passed to the macro
+!   expmode:integer       expansion mode: EN_NORMAL,EN_ARGS,EN_INDEF
+! The procedure 'load_builtins' will collect them by reflection
+! The routines starting with "exp__" are internal and will not be displayed
+! in the help message.
+! The documentation is extracted from annotations @help.syn and @help.txt
+
+!*****************************
+!* Save current file position
+!*****************************
+public function exp__setfl(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ returned:=loc.succ
+ if expmode<>EM_NORMAL then
+  invalidctx(name)
+ elif args.size>0 then
+  invalidargs(name)
+ else
+  sdef:=loc.succ
+  edef:=findtext(l,"\n",sdef)
+  li:=parseint(l,sdef)
+  if getparam("sys_endparse")>sdef then
+   savedfpos.fname:=copytext(l,getparam("sys_endparse"),edef-1)
+   trim(savedfpos.fname)
+   savedfpos.line:=li-1
+  end-if
+  deltext(l,loc)
+  returned:=loc.start
+ end-if
+end-function
+
+!****************************************
+!* Save and update current file position
+!****************************************
+public function exp__macin(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ declarations
+  fp:Filepos
+ end-declarations
+
+ returned:=loc.succ
+ if expmode<>EM_NORMAL then
+  invalidctx(name)
+ elif args.size<>2 then
+  invalidargs(name)
+ else
+  deltext(l,loc)
+  returned:=loc.start
+  fp.fname:=curfile.fname
+  fp.line:=curfile.line
+  stfpos+=[fp]
+  curfile.fname:=args(1)
+  curfile.line:=parseint(args(2),1)
+ end-if
+end-function
+
+!************************
+!* Restore file position
+!************************
+public function exp__macout(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ returned:=loc.succ
+ if expmode<>EM_NORMAL then
+  invalidctx(name)
+ elif args.size>0 then
+  invalidargs(name)
+ elif stfpos.size<1 then
+  disperror(555,_("Stack underflow!!!"))
+ else
+  deltext(l,loc)
+  returned:=loc.start
+  fp:=cutlast(stfpos)
+  curfile.fname:=fp.fname
+  curfile.line:=fp.line
+ end-if
+end-function
+
+!********************************
+!* Add a path for file inclusion
+!********************************
+!@help.syn $addpath f
+!@help.txt add a path for file inclusion
+public function exp_addpath(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ returned:=loc.succ
+ if expmode<>EM_NORMAL then
+  invalidctx(name)
+ elif args.size>0 then
+  invalidargs(name)
+ else
+  sdef:=loc.succ
+  if getcharclass(l,sdef)=SYS_CCLASS_SPACE: sdef+=1
+  edef:=findtext(l,"\n",sdef)
+  if sdef<edef then
+   path:=copytext(l,sdef,edef-1)
+   incdirs+=[path]
+  end-if
+  cleareol(l,loc.start)
+  returned:=loc.start
+ end-if
+end-function
+
+!***********************
+!* Execute an "include"
+!***********************
+!@help.syn $include(f) or\n$include f
+!@help.txt file inclusion
+public function exp_include(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ processarg(args)
+ returned:=loc.succ
+ if args.size=0 then
+  if expmode=EM_ARGS then
+   invalidctx(name)
+  else
+   sdef:=loc.succ
+   if getcharclass(l,sdef)=SYS_CCLASS_SPACE: sdef+=1
+   edef:=findtext(l,"\n",sdef)
+   if sdef<edef then
+    path:=copytext(l,sdef,edef-1)
+    loc.start:=prev_nonspace(l,loc.start)
+    cleareol(l,loc.start)
+    if openfile(path,loc.start) then
+     if synclines then
+      with f=files(files.size) do
+       prefix:=formattext("#line %d %s\n",f.line+1,quote(f.fname,1,0))
+       inserttext(f.buf,prefix,f.col)
+       f.col+=prefix.size
+      end-do
+      curfile.buf:=formattext("#line %d %s\n",1,quote(curfile.fname,1,0))
+      returned:=curfile.buf.size
+     else
+      returned:=1
+     end-if
+    else
+     returned:=loc.start
+    end-if
+   else
+    invalidargs(name)
+   end-if
+  end-if
+ elif args.size>2 or args(0)="" then
+  invalidargs(name)
+ else
+  sep:=if(args.size=2,string(args(2))," ")
+  if openfile(args(1),loc.start) then
+    while(readmore(true)>0) do
+     if getchar(curfile.buf,curfile.buf.size)=getchar("\n"): deltext(curfile.buf,curfile.buf.size,curfile.buf.size)
+     buf+=curfile.buf+sep
+     reset(curfile.buf)
+    end-do
+    asproc(readmore(false))     ! to close included file
+    deltext(buf,buf.size,buf.size)
+    replacetext(l,buf,loc)
+    returned:=loc.start+buf.size-1
+  end-if
+ end-if
+end-function
+
+!****************************
+!* One-line macro definition
+!****************************
+!@help.syn $def(m[,n]) v
+!@help.txt 1-line definition of 'm'
+public function exp_def(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ declarations
+  u:any
+ end-declarations
+ returned:=loc.succ
+ if expmode<>EM_NORMAL then
+  invalidctx(name)
+ elif args.size<1 or args.size>2 then
+  invalidargs(name)
+ else
+  processarg(args)
+  if not isidentvalid(args(1)) then
+   disperror(508,_("Invalid identifier for a macro definition"))
+  else
+   if args.size=2 then
+    nbargs:=parsenbargs(args(2),u)
+    if nbargs<0 then
+     disperror(509,_("Invalid number of arguments for a macro definition"))
+    else
+     vararg:=u.boolean
+    end-if
+   else
+    nbargs:=0
+    vararg:=false
+   end-if
+   if nbargs>=0 then
+    body:=geteol(curfile.buf,loc.succ)
+    if name='Def' or name='Redef': processbuf(body,EM_INDEF)
+    if name='redef' or name='Redef': delmacro(string(args(1)),nbargs,vararg)
+    if newmacro(args(1),nbargs,vararg,body,curfile.fname,curfile.line,name='conddef') then
+     cleareol(l,loc.start)
+     if synclines then
+      li:=formattext("#line %d\n",curfile.line+1)
+      inserttext(l,li,loc.start)
+      returned:=loc.start+li.size
+     else
+      returned:=loc.start
+     end-if
+    end-if
+   end-if
+  end-if
+ end-if
+end-function
+
+!******************************
+!* One-line macro redefinition
+!******************************
+!@help.syn $redef(m[,n]) v
+!@help.txt 1-line redefinition of 'm' (same behavious as $def if 'm' is not defined)
+public function exp_redef(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ returned:=exp_def(l,loc,name,args,expmode)
+end-function
+
+!***********************************
+! One-line macro definition (imexp)
+!***********************************
+!@help.syn $Def(m[,n]) v
+!@help.txt 1-line definition of 'm' with immediate body expansion
+public function exp_Def(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ returned:=exp_def(l,loc,name,args,expmode)
+end-function
+
+!**************************************
+!* One-line macro redefinition (imexp)
+!**************************************
+!@help.syn $Redef(m[,n]) v
+!@help.txt 1-line redefinition of 'm' with immediate body expansion (same behavious as $redef if 'm' is not defined)
+public function exp_Redef(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ returned:=exp_def(l,loc,name,args,expmode)
+end-function
+
+!******************************************
+!* One-line macro definition - conditional
+!******************************************
+!@help.syn $conddef(m[,n]) v
+!@help.txt conditional 1-line definition of 'm'
+public function exp_conddef(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ returned:=exp_def(l,loc,name,args,expmode)
+end-function
+
+!******************************
+!* Multi-line macro definition
+!******************************
+!@help.syn $define(m[,n])\n ...\n$end(define)
+!@help.txt multi-lines definition of 'm'
+public function exp_define(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ declarations
+  u:any
+  body:text
+ end-declarations
+ returned:=loc.succ
+ if expmode<>EM_NORMAL then
+  invalidctx(name)
+ elif args.size<1 or args.size>2 then
+  invalidargs(name)
+ else
+  processarg(args(1))
+  if not isidentvalid(args(1)) then
+   disperror(508,_("Invalid identifier for a macro definition"))
+  else
+   if args.size=2 then
+    nbargs:=parsenbargs(args(2),u)
+    if nbargs<0 then
+     disperror(509,_("Invalid number of arguments for a macro definition"))
+    else
+     vararg:=u.boolean
+    end-if
+   else
+    nbargs:=0
+    vararg:=false
+   end-if
+   lsav:=curfile.line+1
+   if nbargs>=0 and getblock(loc.succ,name,body,loc) then
+     if name='Define' or name='Redefine': processbuf(body,EM_INDEF)
+     if name='redefine' or name='Redefine': delmacro(string(args(1)),nbargs,vararg)
+     if newmacro(args(1),nbargs,vararg,body,curfile.fname,lsav,false) then
+      deltext(l,loc)
+      if synclines then
+       li:=formattext("#line %d\n",curfile.line+1)
+       inserttext(l,li,loc.start)
+       returned:=loc.start+li.size
+      else
+       returned:=loc.start
+      end-if
+     else
+      returned:=loc.succ
+     end-if
+   else
+    returned:=loc.succ
+   end-if
+  end-if
+ end-if
+end-function
+
+!********************************
+!* Multi-line macro redefinition
+!********************************
+!@help.syn $redefine(m[,n])\n ...\n$end(redefine)
+!@help.txt multi-lines redefinition of 'm'
+public function exp_redefine(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ returned:=exp_define(l,loc,name,args,expmode)
+end-function
+
+!**************************************
+!* Multi-line macro definition (imexp)
+!**************************************
+!@help.syn $Define(m[,n])\n ...\n$end(Define)
+!@help.txt multi-lines definition of 'm' with immediate body expansion
+public function exp_Define(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ returned:=exp_define(l,loc,name,args,expmode)
+end-function
+
+!****************************************
+!* Multi-line macro redefinition (imexp)
+!****************************************
+!@help.syn $Redefine(m[,n])\n ...\n$end(Redefine)
+!@help.txt multi-lines redefinition of 'm' with immediate body expansion
+public function exp_Redefine(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ returned:=exp_define(l,loc,name,args,expmode)
+end-function
+
+!**************************
+!* Undefinition of a macro
+!**************************
+!@help.syn $undef(m[,n])
+!@help.txt remove definitions of 'm'
+public function exp_undef(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ declarations
+  u:any
+ end-declarations
+ processarg(args)
+ if args.size<1 or args.size>2 or args(1)='' then
+  invalidargs(name)
+  returned:=loc.succ
+ else
+  deltext(l,loc)
+  returned:=loc.start
+  mn:=string(args(1))
+  if args.size=1 then
+   delmacro(mn)
+  else
+   nbargs:=parsenbargs(args(2),u)
+   delmacro(mn,nbargs,u.boolean)
+  end-if
+ end-if
+end-function
+
+!**********************************
+!* Save all definitions of a macro
+!**********************************
+!@help.syn $pushref(m[,v])
+!@help.txt save definitions of 'm'
+public function exp_pushdef(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ processarg(args)
+ mn:=if(args.size>=1,string(args(1)),"")
+ if expmode<>EM_NORMAL then
+  invalidctx(name)
+ elif args.size<1 or args.size>2 or mn='' or mn in fctnames then
+  invalidargs(name)
+  returned:=loc.succ
+ elif macstack.size>=maxstack then
+  disperror(516,formattext(_("Macro stack is full (max: %d)"),maxstack))
+ else
+  deltext(l,loc)
+  returned:=loc.start
+  if exists(macros(mn)) then
+   macstack+=[macros(mn)]
+   delcell(macros(mn))
+  else                          ! Store a dummy record if macro does not exist
+   macstack+=[[Macro(.name:=mn,.nbargs:=-1)]]
+  end-if
+  if args.size=2 then
+   macros(mn):=[Macro(.name:=mn,.body:=args(2),.fname:=curfile.fname,.line:=curfile.line)]
+  end-if
+ end-if
+end-function
+
+!*************************************
+!* Restore all definitions of a macro
+!*************************************
+!@help.syn $popref(m)
+!@help.txt restore saved definitions of 'm'
+public function exp_popdef(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ processarg(args)
+ if expmode<>EM_NORMAL then
+  invalidctx(name)
+ elif args.size<>1 or args(1)='' then
+  invalidargs(name)
+  returned:=loc.succ
+ else
+  mn:=string(args(1))
+  sts:=macstack.size
+  while(sts>0)
+   with lsm=macstack(sts) do
+    if lsm(1).name=mn then
+     break 2
+    else
+     sts-=1
+    end-if
+   end-do
+  if sts>0 then
+   deltext(l,loc)
+   returned:=loc.start
+   mdef:=cutelt(macstack,sts)
+   if mdef.size=1 and mdef(1).nbargs=-1 then       ! macro did not exist before
+    if exists(macros(mn)): delcell(macros(mn))
+   else
+    macros(mn):=mdef
+   end-if
+  else
+   disperror(513,formattext(_("Macro `%s' cannot be found in the stack ($pushdef must be used before $popdef)"),mn))
+   returned:=loc.succ
+  end-if
+ end-if
+end-function
+
+!**************
+!* Forall loop
+!**************
+!@help.syn $forall(i[,s]) v\n ...\n$end(forall)
+!@help.txt bounded loop
+public function exp_forall(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ declarations
+  body,res:text
+ end-declarations
+ returned:=loc.succ
+ if expmode=EM_ARGS then
+  invalidctx(name)
+ elif args.size<1 or args.size>2 then
+  invalidargs(name)
+ else
+  processarg(args)
+  if not isidentvalid(args(1)) then
+   disperror(508,_("Invalid identifier for a forall loop"))
+  else
+   if synclines: prefix:=formattext("#line %d\n",curfile.line+1)
+   sep:=if(args.size=2,string(args(2))," ")
+   rng:=geteol(curfile.buf,loc.succ)
+   processarg(rng)
+   lsv:=splittext(rng,sep,maxrange+1)
+   if lsv.size>maxrange then
+    disperror(514,formattext(_("Range too large (max: %d)"),maxrange))
+   elif getblock(loc.succ,"forall",body,loc) then
+    if lsv.size>0 then
+     forall(i in lsv) do
+      res+=prefix+formattext("$pushdef(%s,%s)",args(1),i)
+      res+=body
+      res+=formattext("$popdef(%s)\n",args(1))
+     end-do
+     if synclines then
+      res+=formattext("#line %d\n",curfile.line+1)
+      curfile.line-=lsv.size
+     end-if
+     curfile.line-=lsv.size-1 ! the inserted block is 1-line shorter
+    end-if
+    replacetext(l,res,loc)
+    returned:=loc.start
+   end-if
+  end-if
+ end-if
+end-function
+
+!************************
+!* Conditional expansion
+!************************
+!@help.syn $if(cond,v1,v1) or\n$if cond1\n ...\n[$elif cond2\n ...]\n[$else\n ...]\n$end(if)
+!@help.txt conditional expansion
+public function exp_if(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ declarations
+  res:any
+  blks:list of IfBlock
+ end-declarations
+
+ if args.size=3 then
+  processarg(args(1))
+  status:=evaluate(curfile.fname,curfile.line,EVALFMT,args(1),res)
+  if status<>0 then
+   returned:=loc.succ
+  else
+   replacetext(l,args(if(resasbool(res),2,3)),loc)
+   returned:=loc.start
+  end-if
+ elif args.size=0 then
+  if expmode=EM_ARGS then
+   invalidctx("if(ml)")
+   returned:=loc.succ
+  elif not getifblock(loc.succ,geteol(curfile.buf,loc.succ),blks,loc) then
+   returned:=loc.succ
+  else
+   forall(b in blks) do
+    processifcond(b)
+    status:=evaluate(b.fname,b.line-1,EVALFMT,b.cond,res)
+    if status<>0 then
+     returned:=loc.succ
+    elif resasbool(res) then
+     if synclines then
+      prefix:=formattext("#line %d\n",b.line)
+      suffix:=formattext("#line %d\n",curfile.line+1)
+      curfile.line-=1
+     end-if
+     replacetext(l,prefix+formattext("$(_macin,%s,%d)",b.fname,b.line)+
+                   copytext(l,b.begb,b.endb)+
+                   "$(_macout)"+suffix,loc)
+     returned:=loc.start
+     break
+    end-if
+   end-do
+   if returned=0 then  ! no condition validated
+    if synclines then
+     suffix:=formattext("#line %d\n",curfile.line+1)
+     replacetext(l,suffix,loc)
+     returned:=loc.start+suffix.size
+    else
+     deltext(l,loc)
+     returned:=loc.start
+    end-if
+   end-if
+  end-if
+ else
+  invalidargs(name)
+  returned:=loc.succ
+ end-if
+end-function
+
+!******************************
+!* Skip evaluation of argument
+!******************************
+!@help.syn $noexp(value) 
+!@help.txt 'value' without macro expansion
+public function exp_noexp(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ if args.size<>1 then
+  invalidargs(name)
+  returned:=loc.succ
+ else
+  replacetext(l,args(1),loc)
+  returned:=loc.start+args(1).size
+ end-if
+end-function
+
+!***********************************
+!* Retrieve an environment variable
+!***********************************
+!@help.syn $env(var)
+!@help.txt value of environment variable 'var'
+public function exp_env(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ if args.size<>1 then
+  invalidargs(name)
+  returned:=loc.succ
+ else
+  processarg(args)
+  replacetext(l,getenv(args(1)),loc)
+  returned:=loc.start
+ end-if
+end-function
+
+!*************************
+!* Evaluate an expression
+!*************************
+!@help.syn $eval(e)
+!@help.txt evaluation of expression 'e'
+public function exp_eval(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ declarations
+  res:any
+ end-declarations
+ if args.size<>1 then
+  invalidargs(name)
+  returned:=loc.succ
+ else
+  processarg(args)
+  status:=evaluate(curfile.fname,curfile.line,EVALFMT,args(1),res)
+  if status<>0 then
+   returned:=loc.succ
+  else
+   tr:=text(res)
+   replacetext(l,tr,loc)
+   returned:=loc.start+tr.size
+  end-if
+ end-if
+end-function
+
+!*****************************************
+!* Generate a list of values from a range
+!*****************************************
+!@help.syn $range(l,u)
+!@help.txt 'l' and 'u' being integer values with 'l<=u' gives: 'l l+1 l+2...u'
+public function exp_range(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ returned:=loc.succ
+ if args.size<>2 then
+  invalidargs(name)
+ else
+  processarg(args)
+  trim(args(1))
+  trim(args(2))
+  st:=parseint(args(1),1)
+  if getparam("sys_endparse")>=args(1).size then
+   ed:=parseint(args(2),1)
+   if getparam("sys_endparse")>=args(2).size then
+    if st>ed then               ! empty range
+     deltext(l,loc)
+     returned:=loc.start
+    elif ed-st+1<=maxrange then
+     res:=sum(i in st..ed) formattext(" %d",i)
+     trim(res,SYS_LEFT)
+     replacetext(l,res,loc)
+     returned:=loc.start+res.size
+    else
+     disperror(514,formattext(_("Range too large (max: %d)"),maxrange))
+    end-if
+   else
+    disperror(515,_("`range' requires 2 integers"))
+   end-if
+  else
+   disperror(515,_("`range' requires 2 integers"))
+  end-if
+ end-if
+end-function
+
+!****************************
+!* Generate an indexed value
+!****************************
+!@help.syn $index(i,l)
+!@help.txt ith element of the list 'l' (items separated by spaces)
+public function exp_index(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ returned:=loc.succ
+ if args.size<>2 then
+  invalidargs(name)
+ else
+  processarg(args)
+  trim(args(1))
+  trim(args(2))
+  st:=parseint(args(1),1)
+  if getparam("sys_endparse")>=args(1).size then
+   lsv:=splittext(args(2)," ",maxrange+1)
+   if lsv.size>maxrange then
+    disperror(514,formattext(_("Range too large (max: %d)"),maxrange))
+   elif st>=1 and st<=lsv.size then
+    replacetext(l,lsv(st),loc)
+    returned:=loc.start+lsv(st).size
+   else
+    disperror(515,formattext(_("`index' out of range (%d/1..%d)"),st,lsv.size))
+   end-if
+  else
+   disperror(515,_("`index' requires an integer"))
+  end-if
+ end-if
+end-function
+
+!***********************************
+!* Check whether a macro is defined
+!***********************************
+!@help.syn $defined(m) 
+!@help.txt '1' if 'm' is a defined macro, '0' otherwise
+public function exp_defined(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ declarations
+  u:any
+ end-declarations
+ if args.size<1 or args.size>2 then
+  invalidargs(name)
+  returned:=loc.succ
+ else
+  processarg(args)
+  mn:=string(args(1))
+  if mn='' or not exists(macros(mn)) then
+   replacetext(l,"0",loc)
+  elif mn in fctnames or args.size=1 then
+   replacetext(l,"1",loc)
+  else
+   nbargs:=parsenbargs(args(2),u)
+   found:=or(m in macros(mn)) (m.nbargs=nbargs and m.vararg=u.boolean)
+   replacetext(l,if(found,"1","0"),loc)
+  end-if
+  returned:=loc.start+1
+ end-if
+end-function
+
+!************************************
+!* Check whether arguments are empty
+!************************************
+!@help.syn $empty(m)
+!@help.txt '1' if 'm' is an empty string, '0' otherwise
+public function exp_empty(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ if args.size<1 then
+  invalidargs(name)
+  returned:=loc.succ
+ else
+  processarg(args)
+  replacetext(l,if(and(a in args) a.size=0,"1","0"),loc)
+  returned:=loc.start+1
+ end-if
+end-function
+
+!**************************************
+!* Compute the length of its arguments
+!**************************************
+!@help.syn $length(m)
+!@help.txt the string length of all arguments
+public function exp_length(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ if args.size<1 then
+  invalidargs(name)
+  returned:=loc.succ
+ else
+  processarg(args)
+  replacetext(l,text(sum(a in args) a.size),loc)
+  returned:=loc.start+1
+ end-if
+end-function
+
+!*********************
+!* Delete end of line
+!*********************
+!@help.syn $dnl
+!@help.txt delete end of line
+public function exp_dnl(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ if args.size>0 then
+  invalidargs(name)
+  returned:=loc.succ
+ else
+  loc.start:=prev_nonspace(l,loc.start)  ! drop line containing only spaces
+  cleareol(l,loc.start)
+  returned:=loc.start
+ end-if
+end-function
+
+!************
+!* File name
+!************
+!@help.syn $file
+!@help.txt current file name
+public function exp_file(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ if args.size>0 then
+  invalidargs(name)
+  returned:=loc.succ
+ else
+  replacetext(l,curfile.fname,loc)
+  returned:=loc.start+curfile.fname.size
+ end-if
+end-function
+
+!**************
+!* Line number
+!**************
+!@help.syn $line
+!@help.txt current line number
+public function exp_line(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ if args.size>0 then
+  invalidargs(name)
+  returned:=loc.succ
+ else
+  lt:=text(curfile.line)
+  replacetext(l,lt,loc)
+  returned:=loc.start+lt.size
+ end-if
+end-function
+
+!**********************************
+!* Character of the specified code
+!**********************************
+!@help.syn $char(c)
+!@help.txt character corresponding to code point 'c'
+public function exp_char(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ declarations
+  sl:text
+ end-declarations
+ processarg(args)
+ if args.size<>1 or args(1)="" then
+  invalidargs(name)
+  returned:=loc.succ
+ else
+  code:=parseint(args(1),1)
+  if code<1 or getsysstat<>0 then
+   invalidargs(name)
+   returned:=loc.succ
+  else
+   setchar(sl,1,code)
+   replacetext(l,sl,loc)
+   returned:=loc.start+1
+  end-if
+ end-if
+end-function
+
+!******************************
+!* Retrieve system information
+!******************************
+!@help.syn $sysinfo(w)
+!@help.txt system information (w=name,version,release,proc,arch,node,ram,endian,pid)
+public function exp_sysinfo(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ if args.size=0 then
+  si:=getsysinfo
+  replacetext(l,si,loc)
+  returned:=loc.start+si.size
+ elif args.size=1  then
+  trim(args(1))
+  what:=string(args(1))
+  si:=if(what in SYSINFO,getsysinfo(sysopt(what)),"?")
+  replacetext(l,si,loc)
+  returned:=loc.start+si.size
+ else
+  invalidargs(name)
+  returned:=loc.succ
+ end-if
+end-function
+
+!********************************
+!* Version number of a component
+!********************************
+!@help.syn $version(m)
+!@help.txt version number of module/package 'm'
+public function exp_version(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ declarations
+  mp:array(0..3) of textarea
+  lt:text
+ end-declarations
+ if args.size=0 then
+  si:=text(versionnum(''))
+  replacetext(l,si,loc)
+  returned:=loc.start+si.size
+ elif args.size=1  then
+  trim(args(1))
+  what:=string(args(1))
+  vn:=versionnum(what)          ! in case the module is already in memory
+  if vn<0 then
+   fopen("null:",F_ERROR)       ! to hide error messages
+   reset(bufout)
+   fopen("text:bufout",F_OUTPUT)
+   system("mosel","exam","-l","en","-H",what)
+   fclose(F_OUTPUT)
+   fclose(F_ERROR)
+   fopen("text:bufout",F_INPUT)
+   if readtextline(lt)>10 and
+      regmatch(lt,'version \([0-9]*\)\.\([0-9]*\)\.\([0-9]*\)',1,0,mp) then
+    vn:=parseint(lt,mp(1))*1000000+parseint(lt,mp(2))*1000+parseint(lt,mp(3))
+   end-if
+   fclose(F_INPUT)
+   reset(bufout)
+  end-if
+  si:=text(vn)
+  replacetext(l,si,loc)
+  returned:=loc.start+si.size
+ else
+  invalidargs(name)
+  returned:=loc.succ
+ end-if
+end-function
+
+!**********************
+!* Quote a text string
+!**********************
+!@help.syn $quote(l[,q]) 
+!@help.txt 'l' as a quoted string according to conversion 'q' (see mmsystem)
+public function exp_quote(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ if args.size=1  then
+  qt:=quote(args(1))
+  replacetext(l,qt,loc)
+  returned:=loc.start+qt.size
+ elif args.size=2 or args.size=3 then
+  qtype:=parseint(args(2),1)
+  if getparam("sys_endparse")<args(2).size or qtype<-1 or qtype>3 then
+   invalidargs(name)
+   returned:=loc.succ
+  else
+   if args.size=3 then
+    sepc:=if(args(3).size>0,getchar(args(3)),0)
+   else
+    sepc:=0
+   end-if
+   qt:=quote(args(1),qtype,sepc)
+   replacetext(l,qt,loc)
+   returned:=loc.start+qt.size
+  end-if
+ else
+  invalidargs(name)
+  returned:=loc.succ
+ end-if
+end-function
+
+!*********************************
+!* Regular expression comparison
+!*********************************
+!@help.syn $match(l,s,[,o]) 
+!@help.txt '1' if expression 's' is found in 'l' using "regmatch" (see mmsystem), '0' otherwise. Flags 'o' can be 'e' (extended expression) and/or 'i' (case insensitive)
+public function exp_match(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ flags:=0
+ if args.size=3 then
+  if findtext(args(3),'1',1)>0: flags+=REG_ONCE
+  if findtext(args(3),'e',1)>0: flags+=REG_EXTENDED
+  if findtext(args(3),'i',1)>0: flags+=REG_ICASE
+ end-if
+ if args.size=2 or args.size=3 then
+  localsetparam('ioctrl',true)
+  match:=regmatch(args(1),string(args(2)),1,flags)
+  if getparam('iostatus')<>0 then
+   invalidargs(name)
+   returned:=loc.succ
+  else
+   replacetext(l,if(match,'1','0'),loc)
+   returned:=loc.start+1
+  end-if
+ else
+  invalidargs(name)
+  returned:=loc.succ
+ end-if
+end-function
+
+!*********************************
+!* Regular expression replacement
+!*********************************
+!@help.syn $replace(l,s,r,[,o]) 
+!@help.txt replace 's' by 'r' in 'l' using "regreplace" (see mmsystem). Flags 'o' can be '1' (once) and/or 'e' (extended expression) and/or 'i' (case insensitive)
+public function exp_replace(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ flags:=0
+ if args.size=4 then
+  if findtext(args(4),'1',1)>0: flags+=REG_ONCE
+  if findtext(args(4),'e',1)>0: flags+=REG_EXTENDED
+  if findtext(args(4),'i',1)>0: flags+=REG_ICASE
+ end-if
+ if args.size=3 or args.size=4 then
+  localsetparam('ioctrl',true)
+  asproc(regreplace(args(1),string(args(2)),string(args(3)),1,flags))
+  if getparam('iostatus')<>0 then
+   invalidargs(name)
+   returned:=loc.succ
+  else
+   replacetext(l,args(1),loc)
+   returned:=loc.start+args(1).size
+  end-if
+ else
+  invalidargs(name)
+  returned:=loc.succ
+ end-if
+end-function
+
+!**********************************************
+!* Send the definition of a macro to errstream
+!**********************************************
+!@help.syn $dumpdef(m)
+!@help.txt send the definition of macro 'm' to error stream
+public function exp_dumpdef(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ processarg(args)
+ if args.size>1 then
+  invalidargs(name)
+  returned:=loc.succ
+ else
+  deltext(l,loc)
+  returned:=loc.start
+  if args.size=1 then
+   dumpdef(string(args(1)))
+  else
+   forall(m in macnames|exists(macros(m)))
+    dumpdef(macros(m,1).name)
+  end-if
+ end-if
+end-function
+
+!******************************
+!* Send a message to errstream
+!******************************
+!@help.syn $message(m)
+!@help.txt send message 'm' to error stream (no error reported)
+public function exp_message(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ processarg(args)
+ deltext(l,loc)
+ returned:=loc.start
+ fwriteln(errstream,jointext(args,''))
+end-function
+
+!*************************************
+!* Send an error message to errstream
+!*************************************
+!@help.syn $error(m)
+!@help.txt report error 'm'
+public function exp_error(l:text,loc:textarea,name:string,args:list of text,expmode:integer):integer
+ processarg(args)
+ deltext(l,loc)
+ returned:=loc.start
+ disperror(516,jointext(args,''))
+end-function
+
+end-model
